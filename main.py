@@ -8,104 +8,125 @@ def make_tables():
     sums = [0] * 512
     reverse = [0] * 512
     digits = [()] * 512
-    sizes = [0] * 512
-    for digit in range(1, 10):
+    sizes = list(map(int.bit_count, range(512)))
+    # Build every subset once, with central digits first for branching.
+    # A reflected digit shifted right by 17 - sum gives its partner.
+    masks = [0]
+    for digit in (5, 6, 4, 7, 3, 8, 2, 9, 1):
         bit = 1 << (digit - 1)
         reflected = 1 << (16 - digit)
-        entry = ((bit, digit),)
-        for prev in range(bit):
+        entry = (bit,)
+        for prev in masks.copy():
             mask = prev + bit
+            masks.append(mask)
             digits[mask] = digits[prev] + entry
             reverse[mask] = reverse[prev] | reflected
-            sizes[mask] = size = sizes[prev] + 1
             sums[mask] = total = sums[prev] + digit
-            unions[size][total] |= mask
+            unions[sizes[mask]][total] |= mask
 
     # For a triple with one digit chosen, the pair cannot use that
     # digit on either side. Remove it and its reflection in advance.
-    triples = [[(0, 0)] * 10 for _ in range(46)]
+    triples = [[(0, 0)] * 257 for _ in range(25)]
     for total in range(6, 25):
-        for bit, digit in digits[unions[3][total]]:
-            rest = total - digit
+        row = triples[total]
+        for bit in digits[unions[3][total]]:
+            rest = total - sums[bit]
             shift = 17 - rest
             excluded = bit | (reverse[bit] >> shift)
-            triples[total][digit] = (unions[2][rest] & ~excluded, shift)
-    return unions, reverse, sums, digits, sizes, triples
+            row[bit] = (unions[2][rest] & ~excluded, shift)
+    return unions, reverse, digits, sizes, triples
 
 
-UNIONS, REVERSE, SUMS, BITS, SIZES, TRIPLES = make_tables()
-DIGITS = {1 << d: bytes((49 + d,)) for d in range(9)}
+UNIONS, REVERSE, BITS, SIZES, TRIPLES = make_tables()
+DIGITS = {1 << d: str(d + 1) for d in range(9)}
 CLUES = {}
+for total in range(3, 46):
+    label = str(total)
+    CLUES[label + '\\-'] = (total, 0)
+    CLUES['-\\' + label] = (0, total)
 
 
 def solve(grid, width):
+    end = len(grid)
     groups = []
-    across = [0] * len(grid)
+    across = [0] * end
     down = across.copy()
     initial = across.copy()
     whites = []
     queue = []
-    dirs = ((width, across), (1, down))
-    # The first column already stops horizontal scans. Supply a bottom
-    # border for vertical scans, including runs ending on the last row.
-    grid += [b'#'] * width
-    for i, token in enumerate(grid):
-        if token == b'.':
-            whites.append(i)
-        elif token != b'#':
-            clues = CLUES.get(token)
-            if not clues:
-                d, a = token.split(b'\\')
-                if d == b'-':
-                    clues = ((1, int(a)),)
-                elif a == b'-':
-                    clues = ((0, int(d)),)
-                else:
-                    clues = ((0, int(d)), (1, int(a)))
-                CLUES[token] = clues
-            for direction, total in clues:
-                step, other = dirs[direction]
-                start = i + step
-                second = start + step
-                cells = [start, second]
-                j = second + step
-                while grid[j] == b'.':
+    wake = []
+    # A sentinel row stops vertical scans. Each across clue consumes the
+    # entire white run, so the outer loop only visits non-white cells.
+    grid += ['#'] * width
+    i = 0
+    down_step = width - 1
+    while i < end:
+        token = grid[i]
+        i += 1
+        if token == '#':
+            continue
+        try:
+            d, a = CLUES[token]
+        except KeyError:
+            d, a = map(int, token.split('\\'))
+        if d:
+            x = i + down_step
+            y = x + width
+            cells = [x, y]
+            j = y + width
+            while grid[j] == '.':
+                cells.append(j)
+                j += width
+            n = len(cells)
+            allowed = UNIONS[n][d]
+            rid = len(groups)
+            for cell in cells:
+                initial[cell] = allowed
+                down[cell] = rid
+            groups.append((cells, across, 17 - d if n == 2 else d, n))
+            queue.append(rid)
+            wake.append(0)
+        if a:
+            rid = len(groups)
+            j = i + 2
+            if grid[j] != '.':
+                # Both down clues precede this pair. Intersect their
+                # domains here, leaving only the down runs to revisit.
+                shift = 17 - a
+                y = i + 1
+                bits = initial[i] & UNIONS[2][a] & (REVERSE[initial[y]] >> shift)
+                initial[i] = bits
+                initial[y] = REVERSE[bits] >> shift
+                across[i] = across[y] = rid
+                cells = (i, y)
+                groups.append((cells, down, shift, 2))
+                wake.append(9)
+            else:
+                cells = [i, i + 1, j]
+                j += 1
+                while grid[j] == '.':
                     cells.append(j)
-                    j += step
-                count = len(cells)
-                allowed = UNIONS[count][total]
-                rid = len(groups)
-                groups.append((cells, other, total, count))
-                if not direction:
-                    for cell in cells:
-                        initial[cell] = allowed
-                        down[cell] = rid
-                elif count == 2:
-                    # Both vertical clues precede this across clue. Project
-                    # the two domains now, before visiting either down run.
-                    x, y = cells
-                    shift = 17 - total
-                    bits = initial[x] & allowed & (REVERSE[initial[y]] >> shift)
-                    initial[x] = bits
-                    initial[y] = REVERSE[bits] >> shift
-                    across[x] = across[y] = rid
-                    continue
-                else:
-                    for cell in cells:
-                        initial[cell] &= allowed
-                        across[cell] = rid
+                    j += 1
+                n = len(cells)
+                allowed = UNIONS[n][a]
+                for cell in cells:
+                    initial[cell] &= allowed
+                    across[cell] = rid
+                groups.append((cells, down, a, n))
                 queue.append(rid)
+                wake.append(0)
+            whites.extend(cells)
+            i = j
 
-    # Retain a consistent spatial order for ties in the search.
-    whites.reverse()
-    result = search(initial, queue, groups, whites, across, down)
+    result = search(initial, queue, groups, wake, (whites, across, down))
     for i in whites:
         grid[i] = DIGITS[result[i]]
 
 
-def search(domains, queue, groups, whites, across, down):
-    # Iterating a list also visits entries appended during propagation.
-    # Short runs use every change. Long runs need only singleton events.
+def search(domains, queue, groups, wake, layout, sizes=SIZES, reverse=REVERSE):
+    # Each run stores its cells, crossings, sum (shift for pairs), and length.
+    # Wake on domains of at most wake[rid] digits. Zero means already queued.
+    # List iteration includes runs appended during propagation.
     for rid in queue:
         cells, other, total, count = groups[rid]
         available = 511
@@ -114,19 +135,21 @@ def search(domains, queue, groups, whites, across, down):
             # residual run has another singleton. Copies isolate branches.
             for i in cells:
                 mask = domains[i]
-                if SIZES[mask] == 1:
+                if sizes[mask] == 1:
                     break
             else:
+                wake[rid] = 1
                 continue
-            total -= SUMS[mask]
-            if total < 0:
-                return
+            # Each cell was restricted by the union for this size and
+            # sum. Removing one of its digits leaves a valid smaller sum.
+            total -= mask.bit_length()
             count -= 1
             cells = cells.copy()
             cells.remove(i)
             available ^= mask
             groups[rid] = (cells, other, total, count)
             if count > 3:
+                wake[rid] = 1
                 # A cheap necessary condition until three cells remain.
                 # Prior eliminations already excluded their digits from
                 # every remaining domain. Exclude the latest one now.
@@ -136,72 +159,87 @@ def search(domains, queue, groups, whites, across, down):
                     new = old & allowed
                     if not new:
                         return
-                    if SIZES[new] == 1:
+                    if sizes[new] <= wake[rid]:
                         queue.append(rid)
+                        wake[rid] = 0
                     if old != new:
                         domains[cell] = new
-                        if SIZES[new] == 1 or groups[other[cell]][3] <= 3:
-                            queue.append(other[cell])
+                        target = other[cell]
+                        if sizes[new] <= wake[target]:
+                            wake[target] = 0
+                            queue.append(target)
                 continue
+        wake[rid] = 9
         if count == 2:
             # Reverse the partner's bits about the sum. A pair's domains
             # already exclude repeated digits, including in reduced runs.
             i, j = cells
-            shift = 17 - total
             a, b = domains[i], domains[j]
-            x = a & (REVERSE[b] >> shift)
+            x = a & (reverse[b] >> total)
             if not x:
                 return
-            y = REVERSE[x] >> shift
+            y = reverse[x] >> total
         else:
             i, j, k = cells
             a, b, c = domains[i], domains[j], domains[k]
-            if SIZES[a] < SIZES[c]:
+            if sizes[a] < sizes[c]:
                 i, k = k, i
                 a, c = c, a
-            if SIZES[b] < SIZES[c]:
+            if sizes[b] < sizes[c]:
                 j, k = k, j
                 b, c = c, b
             # Fixing the smallest domain turns the other two into a
             # pair. Keep that reduction when the choice is forced.
-            if SIZES[c] == 1:
-                valid, shift = TRIPLES[total][SUMS[c]]
-                x = a & available & valid & (REVERSE[b & available] >> shift)
+            if sizes[c] == 1:
+                valid, shift = TRIPLES[total][c]
+                x = a & available & valid & (reverse[b & available] >> shift)
                 if not x or not c & available:
                     return
-                y = REVERSE[x] >> shift
-                groups[rid] = ((i, j), other, 17 - shift, 2)
+                y = reverse[x] >> shift
+                groups[rid] = ((i, j), other, shift, 2)
+            elif sizes[c] > 3 and available == 511:
+                # Defer broad triples until a cell has at most three
+                # choices. Always apply a just-eliminated digit now.
+                wake[rid] = 3
+                continue
             else:
                 x = y = z = 0
                 complement = TRIPLES[total]
                 first = a & available
-                reflected = REVERSE[b & available]
-                for bit, digit in BITS[c & available]:
-                    valid, shift = complement[digit]
+                reflected = reverse[b & available]
+                for bit in BITS[c & available]:
+                    valid, shift = complement[bit]
                     left = first & valid & (reflected >> shift)
                     if left:
                         x |= left
-                        y |= REVERSE[left] >> shift
+                        y |= reverse[left] >> shift
                         z |= bit
                 if not z:
                     return
                 if z != c:
                     domains[k] = z
-                    queue.append(other[k])
+                    target = other[k]
+                    if sizes[z] <= wake[target]:
+                        wake[target] = 0
+                        queue.append(target)
         if x != a:
             domains[i] = x
-            if SIZES[x] == 1 or groups[other[i]][3] <= 3:
-                queue.append(other[i])
+            target = other[i]
+            if sizes[x] <= wake[target]:
+                wake[target] = 0
+                queue.append(target)
         if y != b:
             domains[j] = y
-            if SIZES[y] == 1 or groups[other[j]][3] <= 3:
-                queue.append(other[j])
+            target = other[j]
+            if sizes[y] <= wake[target]:
+                wake[target] = 0
+                queue.append(target)
 
-    # Branch on the smallest domain. Runs are replaced, never edited,
-    # so each branch needs only shallow copies of the two state lists.
+    # Minimum remaining values with ties broken in reading order.
+    whites, across, down = layout
     smallest = 10
     for i in whites:
-        size = SIZES[domains[i]]
+        size = sizes[domains[i]]
         if 1 < size < smallest:
             best = i
             smallest = size
@@ -209,12 +247,19 @@ def search(domains, queue, groups, whites, across, down):
                 break
     if smallest == 10:
         return domains
-    for digit, _ in BITS[domains[best]]:
+    a, b = across[best], down[best]
+    wake[a] = wake[b] = 0
+    choices = BITS[domains[best]]
+    # Runs are replaced as units, so branches only need shallow copies.
+    # The final alternative can reuse all three lists.
+    for digit in choices[:-1]:
         trial = domains.copy()
         trial[best] = digit
-        result = search(trial, [across[best], down[best]], groups.copy(), whites, across, down)
+        result = search(trial, [a, b], groups.copy(), wake.copy(), layout)
         if result:
             return result
+    domains[best] = choices[-1]
+    return search(domains, [a, b], groups, wake, layout)
 
 
 def main():
@@ -222,7 +267,7 @@ def main():
     dst = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
     name = os.listdir(src)[0]
     with open(src + '/' + name, 'rb') as f:
-        data = f.read().split()
+        data = f.read().decode().split()
     lines = []
     pos = 1
     for _ in range(int(data[0])):
@@ -232,9 +277,9 @@ def main():
         pos += h * w
         solve(grid, w)
         for row in range(0, h * w, w):
-            lines.append(b' '.join(grid[row:row + w]))
+            lines.append(' '.join(grid[row:row + w]))
     with open(dst + '/' + name[:-3] + '.out', 'wb') as f:
-        f.write(b'\n'.join(lines) + b'\n')
+        f.write(('\n'.join(lines) + '\n').encode())
 
 
 if __name__ == '__main__':
